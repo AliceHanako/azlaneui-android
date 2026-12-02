@@ -64,7 +64,7 @@ jobs:
               || true
           )"
 
-          echo "当前已构建版本：${current_tag:-无}"
+          echo "当前已经构建版本：${current_tag:-无}"
 
           should_build="false"
 
@@ -96,6 +96,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: zash
+          fetch-depth: 1
 
       - name: Install build tools
         shell: bash
@@ -103,7 +104,7 @@ jobs:
           set -euo pipefail
 
           sudo apt-get update
-          sudo apt-get install -y jq unzip curl
+          sudo apt-get install -y jq unzip curl openssl
 
       - name: Download Zashboard dist
         shell: bash
@@ -112,7 +113,9 @@ jobs:
 
           echo "下载 Zashboard dist.zip..."
 
-          curl -fL --retry 3 \
+          curl -fL \
+            --retry 3 \
+            --retry-delay 3 \
             "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip" \
             -o dist.zip
 
@@ -155,12 +158,14 @@ jobs:
             exit 1
           fi
 
-          sdkmanager_path="$(find "$sdk_root/cmdline-tools" \
-            -type f \
-            -name sdkmanager \
-            2>/dev/null \
-            | sort -V \
-            | tail -n 1)"
+          sdkmanager_path="$(
+            find "$sdk_root/cmdline-tools" \
+              -type f \
+              -name sdkmanager \
+              2>/dev/null \
+              | sort -V \
+              | tail -n 1
+          )"
 
           if [ -z "$sdkmanager_path" ]; then
             sdkmanager_path="$(command -v sdkmanager || true)"
@@ -174,6 +179,7 @@ jobs:
           echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_MANAGER=$sdkmanager_path" >> "$GITHUB_ENV"
+
           echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
           echo "$(dirname "$sdkmanager_path")" >> "$GITHUB_PATH"
 
@@ -232,7 +238,7 @@ jobs:
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" \
             > android/local.properties
 
-          echo "sdk.dir 已配置为：$ANDROID_HOME"
+          echo "Android SDK 路径配置完成"
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -365,8 +371,92 @@ jobs:
           PY
 
           echo "已配置 ABI：arm64-v8a"
+
           grep -n -A20 "defaultConfig" \
             android/app/build.gradle
+
+      - name: Prepare persistent signing key
+        env:
+          APK_SIGNING_PASSWORD: ${{ secrets.APK_SIGNING_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ -z "${APK_SIGNING_PASSWORD:-}" ]; then
+            echo "::error::没有配置 APK_SIGNING_PASSWORD Secret"
+            exit 1
+          fi
+
+          if [ "${#APK_SIGNING_PASSWORD}" -lt 32 ]; then
+            echo "::error::APK_SIGNING_PASSWORD 至少需要 32 个字符"
+            exit 1
+          fi
+
+          encrypted_file=".github/apk/release.jks.enc"
+          signing_dir="$RUNNER_TEMP/zashboard-signing"
+          key_file="$signing_dir/release.jks"
+
+          mkdir -p "$signing_dir"
+          mkdir -p ".github/apk"
+
+          if [ -f "$encrypted_file" ]; then
+            echo "发现已有加密签名文件，开始解密"
+
+            openssl enc \
+              -d \
+              -aes-256-cbc \
+              -pbkdf2 \
+              -iter 200000 \
+              -in "$encrypted_file" \
+              -out "$key_file" \
+              -pass env:APK_SIGNING_PASSWORD
+          else
+            echo "首次运行，生成新的 Android 签名文件"
+
+            keytool -genkeypair \
+              -noprompt \
+              -keystore "$key_file" \
+              -storetype JKS \
+              -alias release \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Zashboard, OU=Android, O=Personal, C=CN" \
+              -storepass:env APK_SIGNING_PASSWORD \
+              -keypass:env APK_SIGNING_PASSWORD
+
+            openssl enc \
+              -aes-256-cbc \
+              -salt \
+              -pbkdf2 \
+              -iter 200000 \
+              -in "$key_file" \
+              -out "$encrypted_file" \
+              -pass env:APK_SIGNING_PASSWORD
+
+            git config user.name "github-actions[bot]"
+            git config user.email \
+              "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git add -f "$encrypted_file"
+            git commit -m "chore: save encrypted Android signing key"
+            git push origin "HEAD:zash"
+
+            echo "加密签名文件已保存到 zash 分支"
+          fi
+
+          keytool -list \
+            -keystore "$key_file" \
+            -storetype JKS \
+            -alias release \
+            -storepass:env APK_SIGNING_PASSWORD \
+            > /dev/null
+
+          echo "APK_KEYSTORE_PATH=$key_file" \
+            >> "$GITHUB_ENV"
+
+          echo "签名文件准备完成"
 
       - name: Build unsigned release APK
         working-directory: android
@@ -380,44 +470,13 @@ jobs:
             --no-daemon \
             assembleRelease
 
-      - name: Decode release keystore
-        env:
-          RELEASE_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [ -z "${RELEASE_KEYSTORE:-}" ]; then
-            echo "::error::没有配置 RELEASE_KEYSTORE Secret"
-            exit 1
-          fi
-
-          mkdir -p "$RUNNER_TEMP/signing"
-
-          printf '%s' "$RELEASE_KEYSTORE" \
-            | base64 --decode \
-            > "$RUNNER_TEMP/signing/release.jks"
-
-          if [ ! -s "$RUNNER_TEMP/signing/release.jks" ]; then
-            echo "::error::RELEASE_KEYSTORE 解码后为空"
-            exit 1
-          fi
-
-          echo "KEYSTORE_PATH=$RUNNER_TEMP/signing/release.jks" \
-            >> "$GITHUB_ENV"
-
       - name: Align and sign APK
         id: sign
         env:
-          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          APK_SIGNING_PASSWORD: ${{ secrets.APK_SIGNING_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-
-          if [ -z "${RELEASE_KEYSTORE_PASSWORD:-}" ]; then
-            echo "::error::没有配置 RELEASE_KEYSTORE_PASSWORD Secret"
-            exit 1
-          fi
 
           unsigned="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           aligned="$RUNNER_TEMP/app-release-aligned.apk"
@@ -452,9 +511,10 @@ jobs:
             "$aligned"
 
           "$apksigner" sign \
-            --ks "$KEYSTORE_PATH" \
+            --ks "$APK_KEYSTORE_PATH" \
             --ks-key-alias release \
-            --ks-pass "pass:$RELEASE_KEYSTORE_PASSWORD" \
+            --ks-pass "pass:$APK_SIGNING_PASSWORD" \
+            --key-pass "pass:$APK_SIGNING_PASSWORD" \
             --out "$signed" \
             "$aligned"
 
