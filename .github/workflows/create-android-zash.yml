@@ -98,9 +98,12 @@ jobs:
           ref: zash
 
       - name: Install build tools
+        shell: bash
         run: |
+          set -euo pipefail
+
           sudo apt-get update
-          sudo apt-get install -y jq unzip
+          sudo apt-get install -y jq unzip curl
 
       - name: Download Zashboard dist
         shell: bash
@@ -116,8 +119,7 @@ jobs:
           unzip -o dist.zip
 
           if [ ! -f "dist/index.html" ]; then
-            echo "::error::dist/index.html 不存在"
-            echo "当前目录文件："
+            echo "::error::dist.zip 中不存在 dist/index.html"
             find . -maxdepth 3 -type f | sort | head -100
             exit 1
           fi
@@ -135,19 +137,64 @@ jobs:
           distribution: zulu
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Locate preinstalled Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME" ]; then
+            sdk_root="$ANDROID_HOME"
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "$ANDROID_SDK_ROOT" ]; then
+            sdk_root="$ANDROID_SDK_ROOT"
+          else
+            sdk_root="/usr/local/lib/android/sdk"
+          fi
+
+          if [ ! -d "$sdk_root" ]; then
+            echo "::error::找不到 Android SDK：$sdk_root"
+            exit 1
+          fi
+
+          sdkmanager_path="$(find "$sdk_root/cmdline-tools" \
+            -type f \
+            -name sdkmanager \
+            2>/dev/null \
+            | sort -V \
+            | tail -n 1)"
+
+          if [ -z "$sdkmanager_path" ]; then
+            sdkmanager_path="$(command -v sdkmanager || true)"
+          fi
+
+          if [ -z "$sdkmanager_path" ]; then
+            echo "::error::找不到 sdkmanager"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_MANAGER=$sdkmanager_path" >> "$GITHUB_ENV"
+          echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$sdkmanager_path")" >> "$GITHUB_PATH"
+
+          echo "Android SDK：$sdk_root"
+          echo "sdkmanager：$sdkmanager_path"
 
       - name: Install Android SDK components
         shell: bash
         run: |
           set -euo pipefail
 
-          sdkmanager "platform-tools" \
+          sdkmanager="$ANDROID_SDK_MANAGER"
+
+          yes | "$sdkmanager" --licenses > /dev/null || true
+
+          "$sdkmanager" --install \
+            "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-          yes | sdkmanager --licenses > /dev/null || true
+          echo "Android SDK 组件安装完成"
 
       - name: Install Node dependencies
         shell: bash
@@ -173,15 +220,33 @@ jobs:
             echo "android 目录已存在"
           fi
 
+      - name: Configure Android SDK path
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p android
+
+          rm -f android/local.properties
+
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" \
+            > android/local.properties
+
+          echo "sdk.dir 已配置为：$ANDROID_HOME"
+
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
       - name: Capacitor update
+        shell: bash
         run: |
+          set -euo pipefail
           npx cap update android
 
       - name: Capacitor copy
+        shell: bash
         run: |
+          set -euo pipefail
           npx cap copy android
 
       - name: Check web files
@@ -218,7 +283,8 @@ jobs:
             exit 1
           fi
 
-          cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          cp AndroidManifest.xml \
+            android/app/src/main/AndroidManifest.xml
 
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
@@ -233,7 +299,9 @@ jobs:
           application = root.find("application")
 
           if application is None:
-              raise RuntimeError("AndroidManifest.xml 中找不到 application 节点")
+              raise RuntimeError(
+                  "AndroidManifest.xml 中找不到 application 节点"
+              )
 
           application.set(
               f"{{{namespace}}}usesCleartextTraffic",
@@ -261,38 +329,44 @@ jobs:
           path = Path("android/app/build.gradle")
 
           if not path.exists():
-              raise RuntimeError("找不到 android/app/build.gradle")
+              raise RuntimeError(
+                  "找不到 android/app/build.gradle"
+              )
 
           text = path.read_text()
-
           build_number = os.environ["BUILD_NUMBER"]
 
-          version_block = f"""
+          if "abiFilters" not in text:
+              marker = "defaultConfig {"
+
+              if marker not in text:
+                  raise RuntimeError(
+                      "找不到 defaultConfig 配置"
+                  )
+
+              addition = f"""
                   versionCode {build_number}
                   versionName "zashboard-{build_number}"
 
                   ndk {{
                       abiFilters "arm64-v8a"
                   }}
-          """
-
-          if "abiFilters" not in text:
-              marker = "defaultConfig {"
-
-              if marker not in text:
-                  raise RuntimeError("找不到 defaultConfig 配置")
+              """
 
               text = text.replace(
                   marker,
-                  marker + version_block,
+                  marker + addition,
                   1
               )
+          else:
+              print("abiFilters 已存在，保留现有配置")
 
           path.write_text(text)
           PY
 
           echo "已配置 ABI：arm64-v8a"
-          grep -n -A18 "defaultConfig" android/app/build.gradle
+          grep -n -A20 "defaultConfig" \
+            android/app/build.gradle
 
       - name: Build unsigned release APK
         working-directory: android
@@ -351,7 +425,9 @@ jobs:
 
           if [ ! -f "$unsigned" ]; then
             echo "::error::找不到未签名 APK：$unsigned"
-            find android/app/build/outputs -type f -print
+            find android/app/build/outputs \
+              -type f \
+              -print
             exit 1
           fi
 
