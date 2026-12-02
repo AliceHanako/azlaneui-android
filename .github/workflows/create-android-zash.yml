@@ -5,7 +5,8 @@ run-name: Build Zashboard Android APK
 on:
   workflow_dispatch:
   schedule:
-    # UTC 00:17 和 12:17；北京时间 08:17 和 20:17
+    # UTC 00:17 和 12:17
+    # 北京时间 08:17 和 20:17
     - cron: "17 */12 * * *"
 
 permissions:
@@ -25,7 +26,7 @@ jobs:
       upstream_tag: ${{ steps.check.outputs.upstream_tag }}
 
     steps:
-      - name: Check latest upstream release
+      - name: Check latest Zashboard release
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -40,7 +41,7 @@ jobs:
           )"
 
           if [ -z "$upstream_tag" ] || [ "$upstream_tag" = "null" ]; then
-            echo "::error::无法获取 Zashboard 上游最新 Release 标签"
+            echo "::error::无法获取 Zashboard 上游版本"
             exit 1
           fi
 
@@ -55,18 +56,18 @@ jobs:
           )"
 
           echo "上游版本：$upstream_tag"
-          echo "已构建版本：${current_tag:-无}"
+          echo "已经构建版本：${current_tag:-无}"
 
-          should_build=false
+          should_build="false"
 
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             echo "手动运行，强制构建"
-            should_build=true
+            should_build="true"
           elif [ "$upstream_tag" != "$current_tag" ]; then
-            echo "上游版本有变化，需要构建"
-            should_build=true
+            echo "检测到上游新版本，需要构建"
+            should_build="true"
           else
-            echo "上游版本没有变化，跳过下载和构建"
+            echo "上游没有新版本，跳过构建"
           fi
 
           {
@@ -87,28 +88,36 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: zash
+          fetch-depth: 1
 
-      - name: Install utilities
+      - name: Install build tools
+        shell: bash
         run: |
+          set -euo pipefail
+
           sudo apt-get update
-          sudo apt-get install -y curl unzip
+          sudo apt-get install -y curl unzip openssl file
 
       - name: Download Zashboard dist
         shell: bash
         run: |
           set -euo pipefail
 
-          curl -fL --retry 3 \
-            https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip \
+          curl -fL \
+            --retry 3 \
+            --retry-delay 3 \
+            "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip" \
             -o dist.zip
 
           unzip -o dist.zip
 
-          if [ ! -f dist/index.html ]; then
-            echo "::error::dist.zip 中没有 dist/index.html"
+          if [ ! -f "dist/index.html" ]; then
+            echo "::error::dist.zip 中不存在 dist/index.html"
             find . -maxdepth 3 -type f | sort | head -100
             exit 1
           fi
+
+          echo "Zashboard dist 下载成功"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -162,6 +171,9 @@ jobs:
           echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
           echo "$(dirname "$sdkmanager_path")" >> "$GITHUB_PATH"
 
+          echo "Android SDK 路径：$sdk_root"
+          echo "sdkmanager 路径：$sdkmanager_path"
+
       - name: Install Android SDK components
         shell: bash
         run: |
@@ -200,7 +212,9 @@ jobs:
           set -euo pipefail
 
           mkdir -p android
-          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/local.properties
+
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" \
+            > android/local.properties
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -209,10 +223,61 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           npx cap update android
           npx cap copy android
 
-      - name: Install Android manifest
+      - name: Replace Android app icon
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          source_icon="res/icon.png"
+          android_res="android/app/src/main/res"
+
+          if [ ! -f "$source_icon" ]; then
+            echo "::error::找不到图标文件：$source_icon"
+            echo "请在仓库根目录创建 res/icon.png"
+            exit 1
+          fi
+
+          if ! file "$source_icon" | grep -qi "PNG"; then
+            echo "::error::res/icon.png 不是有效的 PNG 文件"
+            file "$source_icon"
+            exit 1
+          fi
+
+          echo "使用图标：$source_icon"
+
+          for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            target_dir="$android_res/mipmap-$density"
+
+            mkdir -p "$target_dir"
+
+            cp "$source_icon" \
+              "$target_dir/ic_launcher.png"
+
+            cp "$source_icon" \
+              "$target_dir/ic_launcher_round.png"
+          done
+
+          # 删除 Capacitor 默认的自适应图标 XML，
+          # 让 Manifest 使用上面复制的 PNG 图标。
+          rm -f \
+            "$android_res/mipmap-anydpi-v26/ic_launcher.xml" \
+            "$android_res/mipmap-anydpi-v26/ic_launcher_round.xml"
+
+          echo "Android 图标替换完成："
+
+          find "$android_res" \
+            \( \
+              -name "ic_launcher.png" -o \
+              -name "ic_launcher_round.png" \
+            \) \
+            -type f \
+            -print
+
+      - name: Install AndroidManifest
         shell: bash
         run: |
           set -euo pipefail
@@ -222,7 +287,8 @@ jobs:
             exit 1
           fi
 
-          cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          cp AndroidManifest.xml \
+            android/app/src/main/AndroidManifest.xml
 
       - name: Configure app version and ARM64
         env:
@@ -238,17 +304,27 @@ jobs:
           from pathlib import Path
 
           path = Path("android/app/build.gradle")
+
           if not path.exists():
-              raise RuntimeError(f"找不到 {path}")
+              raise RuntimeError(
+                  "找不到 android/app/build.gradle"
+              )
 
           text = path.read_text()
-          tag = os.environ["UPSTREAM_TAG"]
+          upstream_tag = os.environ["UPSTREAM_TAG"]
           build_number = os.environ["BUILD_NUMBER"]
 
-          # 显示版本与 Zashboard 上游 Release 标签一致。
-          escaped_tag = tag.replace("\\", "\\\\").replace('"', '\\"')
+          escaped_tag = (
+              upstream_tag
+              .replace("\\", "\\\\")
+              .replace('"', '\\"')
+          )
 
-          version_name_pattern = r'versionName\s+["\'][^"\']*["\']'
+          # 设置 versionName 为 Zashboard 上游版本。
+          version_name_pattern = (
+              r'versionName\s+["\'][^"\']*["\']'
+          )
+
           if re.search(version_name_pattern, text):
               text = re.sub(
                   version_name_pattern,
@@ -266,11 +342,15 @@ jobs:
                   text,
                   count=1
               )
-              if count != 1:
-                  raise RuntimeError("无法在 build.gradle 中定位 defaultConfig")
 
-          # Android versionCode 必须是整数且持续递增。
+              if count != 1:
+                  raise RuntimeError(
+                      "无法设置 versionName"
+                  )
+
+          # versionCode 使用 GitHub Actions 运行编号。
           version_code_pattern = r'versionCode\s+\d+'
+
           if re.search(version_code_pattern, text):
               text = re.sub(
                   version_code_pattern,
@@ -288,9 +368,13 @@ jobs:
                   text,
                   count=1
               )
-              if count != 1:
-                  raise RuntimeError("无法在 build.gradle 中定位 defaultConfig")
 
+              if count != 1:
+                  raise RuntimeError(
+                      "无法设置 versionCode"
+                  )
+
+          # 只保留 ARM64 架构。
           if "abiFilters" not in text:
               text, count = re.subn(
                   r'defaultConfig\s*\{',
@@ -301,12 +385,15 @@ jobs:
                   text,
                   count=1
               )
+
               if count != 1:
-                  raise RuntimeError("无法配置 ARM64 ABI")
+                  raise RuntimeError(
+                      "无法设置 ARM64 ABI"
+                  )
 
           path.write_text(text)
 
-          print(f"versionName: {tag}")
+          print(f"versionName: {upstream_tag}")
           print(f"versionCode: {build_number}")
           print("ABI: arm64-v8a")
           PY
@@ -320,7 +407,7 @@ jobs:
           umask 077
 
           if [ -z "${APK_SIGNING_PASSWORD:-}" ]; then
-            echo "::error::请设置 APK_SIGNING_PASSWORD 仓库 Secret"
+            echo "::error::请配置 APK_SIGNING_PASSWORD Secret"
             exit 1
           fi
 
@@ -334,19 +421,21 @@ jobs:
           key_file="$signing_dir/release.jks"
 
           mkdir -p "$signing_dir"
-          mkdir -p .github/apk
+          mkdir -p ".github/apk"
 
           if [ -f "$encrypted_file" ]; then
             echo "解密已有签名文件"
 
-            openssl enc -d -aes-256-cbc \
+            openssl enc \
+              -d \
+              -aes-256-cbc \
               -pbkdf2 \
               -iter 200000 \
               -in "$encrypted_file" \
               -out "$key_file" \
               -pass env:APK_SIGNING_PASSWORD
           else
-            echo "首次运行，生成签名文件"
+            echo "首次运行，生成 Android 签名文件"
 
             keytool -genkeypair \
               -noprompt \
@@ -360,7 +449,8 @@ jobs:
               -storepass:env APK_SIGNING_PASSWORD \
               -keypass:env APK_SIGNING_PASSWORD
 
-            openssl enc -aes-256-cbc \
+            openssl enc \
+              -aes-256-cbc \
               -salt \
               -pbkdf2 \
               -iter 200000 \
@@ -375,6 +465,8 @@ jobs:
             git add -f "$encrypted_file"
             git commit -m "chore: save encrypted Android signing key"
             git push origin "HEAD:zash"
+
+            echo "加密签名文件已保存"
           fi
 
           keytool -list \
@@ -391,8 +483,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           chmod +x gradlew
-          ./gradlew --no-daemon assembleRelease
+
+          ./gradlew \
+            --no-daemon \
+            assembleRelease
 
       - name: Align and sign APK
         id: sign
@@ -408,14 +504,33 @@ jobs:
 
           if [ ! -f "$unsigned" ]; then
             echo "::error::找不到未签名 APK：$unsigned"
-            find android/app/build/outputs -type f -print
+            find android/app/build/outputs \
+              -type f \
+              -print
             exit 1
           fi
 
           build_tools="$ANDROID_HOME/build-tools/35.0.0"
-          "$build_tools/zipalign" -f -v 4 "$unsigned" "$aligned"
+          zipalign="$build_tools/zipalign"
+          apksigner="$build_tools/apksigner"
 
-          "$build_tools/apksigner" sign \
+          if [ ! -f "$zipalign" ]; then
+            echo "::error::找不到 zipalign：$zipalign"
+            exit 1
+          fi
+
+          if [ ! -f "$apksigner" ]; then
+            echo "::error::找不到 apksigner：$apksigner"
+            exit 1
+          fi
+
+          "$zipalign" \
+            -f \
+            -v 4 \
+            "$unsigned" \
+            "$aligned"
+
+          "$apksigner" sign \
             --ks "$APK_KEYSTORE_PATH" \
             --ks-key-alias release \
             --ks-pass "pass:$APK_SIGNING_PASSWORD" \
@@ -423,9 +538,24 @@ jobs:
             --out "$signed" \
             "$aligned"
 
-          "$build_tools/apksigner" verify --verbose "$signed"
+          "$apksigner" verify \
+            --verbose \
+            "$signed"
 
-          echo "apk_path=$signed" >> "$GITHUB_OUTPUT"
+          if [ ! -f "$signed" ]; then
+            echo "::error::签名后的 APK 不存在"
+            exit 1
+          fi
+
+          echo "APK_PATH=$signed" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zashboard-arm64-v8a-${{ needs.check-upstream.outputs.upstream_tag }}
+          path: ${{ steps.sign.outputs.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Publish APK to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -437,14 +567,20 @@ jobs:
 
             UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
 
+            上游项目：
+            https://github.com/Zephyruso/zashboard
+
             上游版本：
             https://github.com/Zephyruso/zashboard/releases/tag/${{ needs.check-upstream.outputs.upstream_tag }}
 
-            Android versionName：${{ needs.check-upstream.outputs.upstream_tag }}
-            Android ABI：arm64-v8a
+            Android versionName：
+            ${{ needs.check-upstream.outputs.upstream_tag }}
+
+            Android ABI：
+            arm64-v8a
 
             下载下方 APK 文件即可直接安装。
-          files: ${{ steps.sign.outputs.apk_path }}
+          files: ${{ steps.sign.outputs.APK_PATH }}
           overwrite_files: true
           prerelease: false
           draft: false
