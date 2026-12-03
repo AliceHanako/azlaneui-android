@@ -1,181 +1,418 @@
 name: Build Android meta
-run-name: Creating Production Ready Android App 🚀 M
+run-name: Build metacubexd Android arm64-v8a 🚀
+
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: android-latest-metaboard
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: MetaCubeX/metacubexd
+  RELEASE_TAG: latest-metaboard
+
 jobs:
   build:
-    name: Build APK meta
+    name: Build APK meta arm64-v8a
     runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash
+
     steps:
       - name: Checkout source
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           ref: meta
 
-      - name: Install Build Tools and jq
-        run: sudo apt-get update && sudo apt-get install -y hub zipalign apksigner jq
-
-      - name: Setup java
-        uses: actions/setup-java@v3
-        with:
-          distribution: "zulu"
-          java-version: "17"
-
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: 19.x
+          node-version: "22"
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Download and prepare web assets (metacubexd dist)
+      - name: Select Java version
+        id: java
         run: |
-          echo "Downloading gh-pages..."
-          wget https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip
-          echo "Unzipping gh-pages..."
-          unzip -q gh-pages.zip
-          EXTRACTED_DIR="metacubexd-gh-pages"
-          WEB_DIR="www"
-          echo "Preparing $WEB_DIR directory..."
-          rm -rf $WEB_DIR
-          mkdir -p $WEB_DIR
-          echo "Moving assets from $EXTRACTED_DIR to $WEB_DIR..."
-          if [ -d "$EXTRACTED_DIR/dist" ]; then
-            mv $EXTRACTED_DIR/dist/* $WEB_DIR/
-          else
-            shopt -s dotglob
-            mv $EXTRACTED_DIR/* $WEB_DIR/
-            shopt -u dotglob
-          fi
-          echo "Cleaning up downloaded files..."
-          rm gh-pages.zip
-          rm -rf $EXTRACTED_DIR
-          echo "Contents of $WEB_DIR:"
-          ls -l $WEB_DIR
+          set -euo pipefail
 
-      - name: Clean Android Directory Before Add/Sync
+          CAP_MAJOR=$(node -p \
+            "require('@capacitor/android/package.json').version.split('.')[0]")
+
+          case "$CAP_MAJOR" in
+            5|6)
+              JAVA_VERSION=17
+              ;;
+            7|8)
+              JAVA_VERSION=21
+              ;;
+            *)
+              echo "::error::请为 Capacitor ${CAP_MAJOR} 配置对应的 Java 版本。"
+              exit 1
+              ;;
+          esac
+
+          echo "version=$JAVA_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: ${{ steps.java.outputs.version }}
+
+      - name: Get latest metacubexd release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -d "android" ]; then
-            echo "Existing 'android' directory found. Removing it to ensure clean add/sync..."
-            rm -rf android/
-            echo "'android' directory removed."
-          else
-            echo "'android' directory not found. Proceeding."
-          fi
+          set -euo pipefail
 
-      - name: Explicitly Add Android Platform
-        run: npx cap add android
+          RELEASE_JSON="$RUNNER_TEMP/metacubexd-release.json"
 
+          gh api \
+            "repos/${UPSTREAM_REPO}/releases/latest" \
+            > "$RELEASE_JSON"
 
-      - name: Capacitor Sync Android
-        run: npx cap sync android 
+          TAG=$(jq -er \
+            '.tag_name | select(length > 0)' \
+            "$RELEASE_JSON")
 
-      - name: Generate icons and splash screen to android folder
-        run: if [ -d "./resources" ]; then npm install @capacitor/assets --save-dev && npx capacitor-assets generate --android; fi
+          ASSET_URL=$(jq -er '
+            .assets[]
+            | select(.name == "compressed-dist.tgz")
+            | .browser_download_url
+          ' "$RELEASE_JSON")
 
-      - name: AndroidManifestModify
+          VERSION="${TAG#v}"
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "asset_url=$ASSET_URL"
+            echo "timestamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Upstream release: $TAG"
+
+      - name: Download and prepare metacubexd web assets
+        env:
+          ASSET_URL: ${{ steps.upstream.outputs.asset_url }}
         run: |
-          if [ -f "AndroidManifest.xml" ]; then
-            echo "Copying custom AndroidManifest.xml"
-            cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
-          else
-            echo "Custom AndroidManifest.xml not found, using default."
-          fi
+          set -euo pipefail
 
-      - name: Build unsigned app
-        run: cd android && ./gradlew assembleRelease
+          curl --fail --location --retry 3 \
+            "$ASSET_URL" \
+            --output "$RUNNER_TEMP/metacubexd-dist.tgz"
 
-      - name: Extract Android signing key from env
-        run: |
-          echo "${{ secrets.RELEASE_KEYSTORE }}" > android/release.jks.base64
-          base64 -d android/release.jks.base64 > android/release.decrypted.jks
+          rm -rf www
+          mkdir -p www
 
-      - name: Sign release build
-        run: |
-          UNSIGNED_APK="./android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          ALIGNED_APK="./android/app/build/outputs/apk/release/app-release-unsigned-aligned.apk"
-          SIGNED_APK="./android/app/build/outputs/apk/release/app-release-signed.apk"
-          echo "Aligning $UNSIGNED_APK..."
-          zipalign -v 4 "$UNSIGNED_APK" "$ALIGNED_APK"
-          echo "Signing $ALIGNED_APK..."
-          apksigner sign \
-            --ks android/release.decrypted.jks \
-            --ks-key-alias release \
-            --ks-pass pass:${{ secrets.RELEASE_KEYSTORE_PASSWORD }} \
-            --out "$SIGNED_APK" \
-            "$ALIGNED_APK"
-          echo "Signed APK created at $SIGNED_APK"
-          ls -l ./android/app/build/outputs/apk/release/
+          tar -xzf "$RUNNER_TEMP/metacubexd-dist.tgz" \
+            -C www
 
-      - name: Fetch Latest Tag from metacubexd
-        id: get_metacubexd_tag
-        run: |
-          METACUBEXD_REPO="MetaCubeX/metacubexd"
-          echo "Fetching latest release tag from $METACUBEXD_REPO..."
-          LATEST_TAG=$(curl -sL "https://api.github.com/repos/$METACUBEXD_REPO/releases/latest" | jq -r .tag_name)
-          if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" == "null" ]; then
-            echo "::error::Could not fetch latest tag from $METACUBEXD_REPO or no releases found."
+          if [ ! -f www/index.html ]; then
+            echo "::error::没有找到 www/index.html，请检查上游压缩包结构。"
             exit 1
           fi
-          echo "Successfully fetched LATEST_TAG: $LATEST_TAG"
-          echo "LATEST_TAG=$LATEST_TAG" >> $GITHUB_OUTPUT
 
-      - name: Set Build Timestamp Tag
-        id: current-datetime
-        run: echo "CURRENT_DATETIME=$(date +'%Y-%m-%d-%H_%M_%S%z')" >> "$GITHUB_OUTPUT"
+      - name: Clean and add Android platform
+        run: |
+          set -euo pipefail
 
-      - name: Upload build output artifact
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: Generate icons and splash screen
+        run: |
+          set -euo pipefail
+
+          if [ -d resources ]; then
+            npm install --save-dev @capacitor/assets
+            npx capacitor-assets generate --android
+          fi
+
+      - name: Apply custom AndroidManifest
+        run: |
+          set -euo pipefail
+
+          if [ -f AndroidManifest.xml ]; then
+            cp AndroidManifest.xml \
+              android/app/src/main/AndroidManifest.xml
+          fi
+
+      - name: Configure arm64-v8a and application version
+        env:
+          APP_VERSION: ${{ steps.upstream.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          from pathlib import Path
+
+          gradle = Path("android/app/build.gradle")
+          if not gradle.is_file():
+              raise SystemExit("android/app/build.gradle not found")
+
+          version_code = int(os.environ["GITHUB_RUN_NUMBER"])
+          if not 1 <= version_code <= 2100000000:
+              raise SystemExit("Android versionCode is out of range")
+
+          version_name = (
+              os.environ["APP_VERSION"]
+              .replace("\\", "\\\\")
+              .replace('"', '\\"')
+              .replace("\n", "")
+              .replace("\r", "")
+          )
+
+          with gradle.open("a", encoding="utf-8") as f:
+              f.write(
+                  "\n"
+                  "// GitHub Actions configuration\n"
+                  "android {\n"
+                  "    defaultConfig {\n"
+                  f'        versionName "{version_name}"\n'
+                  f"        versionCode {version_code}\n"
+                  "        ndk {\n"
+                  "            abiFilters.clear()\n"
+                  '            abiFilters "arm64-v8a"\n'
+                  "        }\n"
+                  "    }\n"
+                  "}\n"
+              )
+          PY
+
+      - name: Build unsigned APK
+        working-directory: android
+        run: |
+          set -euo pipefail
+
+          chmod +x gradlew
+
+          ./gradlew assembleRelease \
+            --no-daemon \
+            --stacktrace
+
+      - name: Locate Android build tools
+        id: tools
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          : "${SDK_ROOT:?Android SDK path is missing}"
+
+          BUILD_TOOLS=$(find "$SDK_ROOT/build-tools" \
+            -mindepth 1 -maxdepth 1 -type d |
+            sort -V | tail -n 1)
+
+          for TOOL in aapt2 zipalign apksigner; do
+            if [ ! -x "$BUILD_TOOLS/$TOOL" ]; then
+              echo "::error::找不到工具：$BUILD_TOOLS/$TOOL"
+              exit 1
+            fi
+          done
+
+          echo "directory=$BUILD_TOOLS" >> "$GITHUB_OUTPUT"
+
+      - name: Read actual APK name and version
+        id: apk
+        env:
+          BUILD_TOOLS: ${{ steps.tools.outputs.directory }}
+        run: |
+          set -euo pipefail
+
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+
+          test -f "$UNSIGNED_APK"
+
+          "$BUILD_TOOLS/aapt2" dump badging \
+            "$UNSIGNED_APK" \
+            > "$RUNNER_TEMP/apk-badging.txt"
+
+          python3 <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          badging = (
+              Path(os.environ["RUNNER_TEMP"])
+              / "apk-badging.txt"
+          ).read_text(encoding="utf-8")
+
+          # 读取 APK 默认应用名称，不硬编码软件名
+          label = re.search(
+              r"^application-label:'(.*)'$",
+              badging,
+              re.MULTILINE,
+          )
+
+          # 默认名称为空时，尝试读取其他语言的名称
+          if label is None or not label.group(1).strip():
+              label = re.search(
+                  r"^application-label-[^:]+:'(.+)'$",
+                  badging,
+                  re.MULTILINE,
+              )
+
+          package = re.search(
+              r"^package:.*$",
+              badging,
+              re.MULTILINE,
+          )
+
+          version = (
+              re.search(r"\bversionName='([^']+)'", package.group(0))
+              if package else None
+          )
+
+          if label is None or not label.group(1).strip():
+              raise SystemExit("无法从 APK 读取应用名称")
+
+          if version is None:
+              raise SystemExit("无法从 APK 读取 versionName")
+
+          app_name = label.group(1).strip()
+          version_name = version.group(1).strip()
+
+          def safe_filename(value):
+              # 保留中文，替换路径分隔符和文件名非法字符
+              value = re.sub(
+                  r'[<>:"/\\|?*\x00-\x1f\x7f]',
+                  "_",
+                  value,
+              ).strip(" .")
+              if not value:
+                  raise SystemExit("清理后的文件名为空")
+              return value
+
+          filename = (
+              f"{safe_filename(app_name)}-"
+              f"{safe_filename(version_name)}-arm64-v8a.apk"
+          )
+
+          with open(
+              os.environ["GITHUB_OUTPUT"],
+              "a",
+              encoding="utf-8",
+          ) as f:
+              f.write(f"app_name={app_name}\n")
+              f.write(f"version={version_name}\n")
+              f.write(f"filename={filename}\n")
+              f.write(f"artifact_name={filename[:-4]}\n")
+              f.write(f"path=release/{filename}\n")
+
+          print(f"应用名称：{app_name}")
+          print(f"应用版本：{version_name}")
+          print(f"APK 文件名：{filename}")
+          PY
+
+      - name: Align, sign and verify APK
+        env:
+          BUILD_TOOLS: ${{ steps.tools.outputs.directory }}
+          APK_PATH: ${{ steps.apk.outputs.path }}
+          RELEASE_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          : "${RELEASE_KEYSTORE:?请配置 RELEASE_KEYSTORE Secret}"
+          : "${RELEASE_KEYSTORE_PASSWORD:?请配置 RELEASE_KEYSTORE_PASSWORD Secret}"
+
+          KEYSTORE="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$KEYSTORE"' EXIT
+
+          printf '%s\n' "$RELEASE_KEYSTORE" |
+            sed '/^-----/d' |
+            tr -d '\r\n ' |
+            base64 --decode > "$KEYSTORE"
+
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="$RUNNER_TEMP/app-release-aligned.apk"
+
+          mkdir -p release
+
+          "$BUILD_TOOLS/zipalign" \
+            -f -v 4 \
+            "$UNSIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias release \
+            --ks-pass env:RELEASE_KEYSTORE_PASSWORD \
+            --key-pass env:RELEASE_KEYSTORE_PASSWORD \
+            --out "$APK_PATH" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS/apksigner" verify \
+            --verbose \
+            "$APK_PATH"
+
+          python3 <<'PY'
+          import os
+          import zipfile
+
+          apk_path = os.environ["APK_PATH"]
+
+          with zipfile.ZipFile(apk_path) as apk:
+              abis = {
+                  name.split("/")[1]
+                  for name in apk.namelist()
+                  if name.startswith("lib/")
+                  and name.endswith(".so")
+                  and len(name.split("/")) >= 3
+              }
+
+          unexpected = abis - {"arm64-v8a"}
+          if unexpected:
+              raise SystemExit(
+                  f"发现非目标架构原生库：{sorted(unexpected)}"
+              )
+
+          print("原生库架构：", sorted(abis) or "无原生库")
+          print("最终 APK：", apk_path)
+          PY
+
+          ls -lh "$APK_PATH"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: build-output-${{ steps.get_metacubexd_tag.outputs.LATEST_TAG }}-${{ steps.current-datetime.outputs.CURRENT_DATETIME }}
-          path: |
-             ./android/app/build/outputs/apk/release/app-release-signed.apk
-             ./android/app/build/outputs/apk/release/output-metadata.json
-             ./android/app/build/outputs/mapping/release/mapping.txt
-          if-no-files-found: warn
+          name: ${{ steps.apk.outputs.artifact_name }}
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
           retention-days: 5
 
-      - name: Rename Signed APK
-        id: rename_apk
-        run: |
-          VERSION_NAME="${{ steps.get_metacubexd_tag.outputs.LATEST_TAG }}"
-          echo "Using Metacubexd LATEST_TAG for renaming: $VERSION_NAME"
-          if [ -z "$VERSION_NAME" ]; then
-            echo "::error::Metacubexd LATEST_TAG is empty in Rename step."
-            exit 1
-          fi
-          SOURCE_APK="./android/app/build/outputs/apk/release/app-release-signed.apk"
-          SANITIZED_VERSION_NAME=$(echo "$VERSION_NAME" | sed 's/[^a-zA-Z0-9._-]/_/g')
-          FINAL_APK_NAME="Azlaneui-${SANITIZED_VERSION_NAME}.apk"
-          if [ ! -f "$SOURCE_APK" ]; then
-             echo "::error::Source APK '$SOURCE_APK' not found!"
-             ls -l ./android/app/build/outputs/apk/release/
-             exit 1
-          fi
-          echo "Moving '$SOURCE_APK' to '$FINAL_APK_NAME'"
-          mv "$SOURCE_APK" "$FINAL_APK_NAME"
-          echo "Successfully renamed APK to $FINAL_APK_NAME"
-          echo "FINAL_APK_PATH=$FINAL_APK_NAME" >> $GITHUB_OUTPUT
-
-      - name: Verify Renamed APK
-        run: |
-          echo "Verifying renamed file:"
-          ls -l "${{ steps.rename_apk.outputs.FINAL_APK_PATH }}" || (echo "::error::Verification failed: Renamed file '${{ steps.rename_apk.outputs.FINAL_APK_PATH }}' not found!" && exit 1)
-
-      - name: Upload APK to GitHub Release
-        uses: softprops/action-gh-release@v1
+      - name: Publish APK to GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest-metaboard
-          name: Azlaneui ${{ steps.get_metacubexd_tag.outputs.LATEST_TAG }} (meta)
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: meta
+          name: ${{ steps.apk.outputs.app_name }} ${{ steps.apk.outputs.version }} (arm64-v8a)
           body: |
-            Android build corresponding to metacubexd release tag: **${{ steps.get_metacubexd_tag.outputs.LATEST_TAG }} (meta)**
-            Generated by GitHub Actions run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            Triggered by: ${{ github.actor }}
-            Build Timestamp: ${{ steps.current-datetime.outputs.CURRENT_DATETIME }}
-          files: ${{ steps.rename_apk.outputs.FINAL_APK_PATH }}
+            应用名称：${{ steps.apk.outputs.app_name }}
+            应用版本：${{ steps.apk.outputs.version }}
+            网页来源：${{ env.UPSTREAM_REPO }}
+            上游版本：${{ steps.upstream.outputs.tag }}
+            目标架构：arm64-v8a
+            APK 文件：${{ steps.apk.outputs.filename }}
+            构建时间：${{ steps.upstream.outputs.timestamp }}
+
+            构建记录：
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          files: ${{ steps.apk.outputs.path }}
+          fail_on_unmatched_files: true
+          overwrite_files: true
           prerelease: false
           draft: false
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
