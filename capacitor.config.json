@@ -1,6 +1,6 @@
 {
   "appId": "com.fgfgui.metacubexd",
-  "appName": "PANEL",
+  "appName": "metacubexd",
   "webDir": "metacubexd-gh-pages",
   "server": {
     "androidScheme": "http"
