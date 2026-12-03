@@ -1,418 +1,481 @@
 name: Build Android meta
-run-name: Build metacubexd Android arm64-v8a 🚀
+
+run-name: Build Metacubexd Android APK
 
 on:
   workflow_dispatch:
+  schedule:
+    # UTC 00:27 和 12:27
+    # 北京时间 08:27 和 20:27
+    - cron: "27 */12 * * *"
 
 permissions:
   contents: write
 
 concurrency:
-  group: android-latest-metaboard
+  group: build-android-meta
   cancel-in-progress: false
 
-env:
-  UPSTREAM_REPO: MetaCubeX/metacubexd
-  RELEASE_TAG: latest-metaboard
-
 jobs:
-  build:
-    name: Build APK meta arm64-v8a
+  check-upstream:
+    name: Check Metacubexd upstream version
     runs-on: ubuntu-latest
 
-    defaults:
-      run:
-        shell: bash
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
 
     steps:
-      - name: Checkout source
+      - name: Check latest upstream release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          upstream_tag="$(
+            gh api \
+              repos/MetaCubeX/metacubexd/releases/latest \
+              --jq '.tag_name'
+          )"
+
+          if [ -z "$upstream_tag" ] || [ "$upstream_tag" = "null" ]; then
+            echo "::error::无法获取 Metacubexd 最新 Release 标签"
+            exit 1
+          fi
+
+          current_tag="$(
+            gh api \
+              "repos/$GITHUB_REPOSITORY/releases/tags/latest-metaboard" \
+              --jq '.body' \
+              2>/dev/null \
+              | sed -n 's/^UPSTREAM_TAG: //p' \
+              | head -n 1 \
+              || true
+          )"
+
+          echo "上游最新版本：$upstream_tag"
+          echo "当前已构建版本：${current_tag:-无}"
+
+          should_build=false
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "手动运行，强制构建"
+            should_build=true
+          elif [ "$upstream_tag" != "$current_tag" ]; then
+            echo "检测到上游新版本，需要构建"
+            should_build=true
+          else
+            echo "没有新版本，跳过下载和构建"
+          fi
+
+          {
+            echo "upstream_tag=$upstream_tag"
+            echo "should_build=$should_build"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ARM64 APK
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
+
+    steps:
+      - name: Checkout meta branch
         uses: actions/checkout@v4
         with:
           ref: meta
+
+      - name: Install utilities
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y curl unzip openssl file
+
+      - name: Verify icon source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          icon="resources/icon.png"
+
+          if [ ! -f "$icon" ]; then
+            echo "::error::meta 分支中找不到 resources/icon.png"
+            exit 1
+          fi
+
+          if ! file --mime-type "$icon" | grep -q "image/png"; then
+            echo "::error::resources/icon.png 不是有效的 PNG 文件"
+            file "$icon"
+            exit 1
+          fi
+
+          file "$icon"
+
+      - name: Download Metacubexd web assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 固定本次下载的 gh-pages 提交。
+          pages_sha="$(
+            gh api \
+              repos/MetaCubeX/metacubexd/commits/gh-pages \
+              --jq '.sha'
+          )"
+
+          echo "下载 gh-pages 提交：$pages_sha"
+
+          archive="$RUNNER_TEMP/metacubexd-pages.zip"
+          extract_dir="$RUNNER_TEMP/metacubexd-pages"
+
+          curl -fL --retry 3 \
+            "https://github.com/MetaCubeX/metacubexd/archive/$pages_sha.zip" \
+            -o "$archive"
+
+          mkdir -p "$extract_dir"
+          unzip -q "$archive" -d "$extract_dir"
+
+          source_dir="$extract_dir/metacubexd-$pages_sha"
+
+          if [ -d "$source_dir/dist" ]; then
+            source_dir="$source_dir/dist"
+          fi
+
+          if [ ! -f "$source_dir/index.html" ]; then
+            echo "::error::下载的网页资源中找不到 index.html"
+            exit 1
+          fi
+
+          rm -rf www
+          mkdir -p www
+          cp -a "$source_dir/." www/
+
+          test -f www/index.html
+
+          echo "PAGES_SHA=$pages_sha" >> "$GITHUB_ENV"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Select Java version
-        id: java
-        run: |
-          set -euo pipefail
-
-          CAP_MAJOR=$(node -p \
-            "require('@capacitor/android/package.json').version.split('.')[0]")
-
-          case "$CAP_MAJOR" in
-            5|6)
-              JAVA_VERSION=17
-              ;;
-            7|8)
-              JAVA_VERSION=21
-              ;;
-            *)
-              echo "::error::请为 Capacitor ${CAP_MAJOR} 配置对应的 Java 版本。"
-              exit 1
-              ;;
-          esac
-
-          echo "version=$JAVA_VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: zulu
-          java-version: ${{ steps.java.outputs.version }}
+          java-version: "17"
 
-      - name: Get latest metacubexd release
-        id: upstream
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Locate preinstalled Android SDK
+        shell: bash
         run: |
           set -euo pipefail
 
-          RELEASE_JSON="$RUNNER_TEMP/metacubexd-release.json"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
-          gh api \
-            "repos/${UPSTREAM_REPO}/releases/latest" \
-            > "$RELEASE_JSON"
-
-          TAG=$(jq -er \
-            '.tag_name | select(length > 0)' \
-            "$RELEASE_JSON")
-
-          ASSET_URL=$(jq -er '
-            .assets[]
-            | select(.name == "compressed-dist.tgz")
-            | .browser_download_url
-          ' "$RELEASE_JSON")
-
-          VERSION="${TAG#v}"
-
-          {
-            echo "tag=$TAG"
-            echo "version=$VERSION"
-            echo "asset_url=$ASSET_URL"
-            echo "timestamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-          } >> "$GITHUB_OUTPUT"
-
-          echo "Upstream release: $TAG"
-
-      - name: Download and prepare metacubexd web assets
-        env:
-          ASSET_URL: ${{ steps.upstream.outputs.asset_url }}
-        run: |
-          set -euo pipefail
-
-          curl --fail --location --retry 3 \
-            "$ASSET_URL" \
-            --output "$RUNNER_TEMP/metacubexd-dist.tgz"
-
-          rm -rf www
-          mkdir -p www
-
-          tar -xzf "$RUNNER_TEMP/metacubexd-dist.tgz" \
-            -C www
-
-          if [ ! -f www/index.html ]; then
-            echo "::error::没有找到 www/index.html，请检查上游压缩包结构。"
+          if [ ! -d "$sdk_root" ]; then
+            echo "::error::找不到 Android SDK：$sdk_root"
             exit 1
           fi
 
-      - name: Clean and add Android platform
+          sdkmanager_path="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$sdkmanager_path" ]; then
+            sdkmanager_path="$(
+              find "$sdk_root/cmdline-tools" \
+                -type f \
+                -name sdkmanager \
+                | sort -V \
+                | tail -n 1
+            )"
+          fi
+
+          if [ -z "$sdkmanager_path" ] || [ ! -x "$sdkmanager_path" ]; then
+            echo "::error::找不到 sdkmanager"
+            exit 1
+          fi
+
+          {
+            echo "ANDROID_HOME=$sdk_root"
+            echo "ANDROID_SDK_ROOT=$sdk_root"
+            echo "ANDROID_SDK_MANAGER=$sdkmanager_path"
+          } >> "$GITHUB_ENV"
+
+          echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Install Android SDK components
+        shell: bash
         run: |
           set -euo pipefail
 
+          yes | "$ANDROID_SDK_MANAGER" --licenses >/dev/null || true
+
+          "$ANDROID_SDK_MANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Install Node dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Create Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 与原 meta 工作流一致，每次创建干净的 Android 项目。
           rm -rf android
           npx cap add android
-          npx cap sync android
 
-      - name: Generate icons and splash screen
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" \
+            > android/local.properties
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+
+      - name: Verify copied web assets
+        shell: bash
         run: |
           set -euo pipefail
 
-          if [ -d resources ]; then
-            npm install --save-dev @capacitor/assets
-            npx capacitor-assets generate --android
+          if [ ! -f android/app/src/main/assets/public/index.html ]; then
+            echo "::error::网页未正确复制到 Android 项目，请检查 Capacitor webDir"
+            exit 1
           fi
 
-      - name: Apply custom AndroidManifest
+      - name: Generate Android icons
+        shell: bash
         run: |
           set -euo pipefail
+
+          npm install \
+            --no-save \
+            --no-package-lock \
+            @capacitor/assets@3
+
+          npx capacitor-assets generate --android
+
+          echo "Android 图标资源："
+          find android/app/src/main/res \
+            -type f \
+            -name '*launcher*' \
+            -print
+
+      - name: Configure Android manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          manifest="android/app/src/main/AndroidManifest.xml"
 
           if [ -f AndroidManifest.xml ]; then
-            cp AndroidManifest.xml \
-              android/app/src/main/AndroidManifest.xml
+            cp AndroidManifest.xml "$manifest"
           fi
 
-      - name: Configure arm64-v8a and application version
-        env:
-          APP_VERSION: ${{ steps.upstream.outputs.version }}
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          namespace = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", namespace)
+
+          path = "android/app/src/main/AndroidManifest.xml"
+          tree = ET.parse(path)
+          root = tree.getroot()
+          app = root.find("application")
+
+          if app is None:
+              raise RuntimeError("AndroidManifest.xml 缺少 application 节点")
+
+          app.set(f"{{{namespace}}}icon", "@mipmap/ic_launcher")
+          app.set(f"{{{namespace}}}roundIcon", "@mipmap/ic_launcher_round")
+          app.set(f"{{{namespace}}}usesCleartextTraffic", "true")
+
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          PY
+
+      - name: Configure app version and ARM64
+        shell: bash
         run: |
           set -euo pipefail
 
-          python3 <<'PY'
-          import os
-          from pathlib import Path
+          test -f android/app/build.gradle
 
-          gradle = Path("android/app/build.gradle")
-          if not gradle.is_file():
-              raise SystemExit("android/app/build.gradle not found")
+          # 在文件末尾设置，覆盖模板中的默认版本配置。
+          cat >> android/app/build.gradle <<'GRADLE'
 
-          version_code = int(os.environ["GITHUB_RUN_NUMBER"])
-          if not 1 <= version_code <= 2100000000:
-              raise SystemExit("Android versionCode is out of range")
+          android {
+              defaultConfig {
+                  versionCode Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER"))
+                  versionName System.getenv("UPSTREAM_TAG")
 
-          version_name = (
-              os.environ["APP_VERSION"]
-              .replace("\\", "\\\\")
-              .replace('"', '\\"')
-              .replace("\n", "")
-              .replace("\r", "")
-          )
+                  ndk {
+                      abiFilters.clear()
+                      abiFilters.add("arm64-v8a")
+                  }
+              }
+          }
+          GRADLE
 
-          with gradle.open("a", encoding="utf-8") as f:
-              f.write(
-                  "\n"
-                  "// GitHub Actions configuration\n"
-                  "android {\n"
-                  "    defaultConfig {\n"
-                  f'        versionName "{version_name}"\n'
-                  f"        versionCode {version_code}\n"
-                  "        ndk {\n"
-                  "            abiFilters.clear()\n"
-                  '            abiFilters "arm64-v8a"\n'
-                  "        }\n"
-                  "    }\n"
-                  "}\n"
-              )
-          PY
+          echo "versionName：$UPSTREAM_TAG"
+          echo "versionCode：$GITHUB_RUN_NUMBER"
 
-      - name: Build unsigned APK
+      - name: Prepare persistent signing key
+        env:
+          APK_SIGNING_PASSWORD: ${{ secrets.APK_SIGNING_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ "${#APK_SIGNING_PASSWORD}" -lt 32 ]; then
+            echo "::error::请设置至少 32 个字符的 APK_SIGNING_PASSWORD Secret"
+            exit 1
+          fi
+
+          encrypted_file=".github/apk/release.jks.enc"
+          signing_dir="$RUNNER_TEMP/metacubexd-signing"
+          key_file="$signing_dir/release.jks"
+
+          mkdir -p "$signing_dir" .github/apk
+
+          if [ -f "$encrypted_file" ]; then
+            echo "解密 meta 分支已有签名"
+
+            openssl enc -d -aes-256-cbc \
+              -pbkdf2 \
+              -iter 200000 \
+              -in "$encrypted_file" \
+              -out "$key_file" \
+              -pass env:APK_SIGNING_PASSWORD
+          else
+            echo "首次运行，生成签名"
+
+            keytool -genkeypair \
+              -noprompt \
+              -keystore "$key_file" \
+              -storetype JKS \
+              -alias release \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Metacubexd, OU=Android, O=Personal, C=CN" \
+              -storepass:env APK_SIGNING_PASSWORD \
+              -keypass:env APK_SIGNING_PASSWORD
+
+            openssl enc -aes-256-cbc \
+              -salt \
+              -pbkdf2 \
+              -iter 200000 \
+              -in "$key_file" \
+              -out "$encrypted_file" \
+              -pass env:APK_SIGNING_PASSWORD
+
+            git config user.name "github-actions[bot]"
+            git config user.email \
+              "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git add -f "$encrypted_file"
+            git commit -m "chore: save encrypted meta signing key"
+            git push origin "HEAD:meta"
+          fi
+
+          keytool -list \
+            -keystore "$key_file" \
+            -alias release \
+            -storepass:env APK_SIGNING_PASSWORD \
+            >/dev/null
+
+          echo "APK_KEYSTORE_PATH=$key_file" >> "$GITHUB_ENV"
+
+      - name: Build unsigned release APK
         working-directory: android
+        shell: bash
         run: |
           set -euo pipefail
 
           chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
 
-          ./gradlew assembleRelease \
-            --no-daemon \
-            --stacktrace
-
-      - name: Locate Android build tools
-        id: tools
-        run: |
-          set -euo pipefail
-
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          : "${SDK_ROOT:?Android SDK path is missing}"
-
-          BUILD_TOOLS=$(find "$SDK_ROOT/build-tools" \
-            -mindepth 1 -maxdepth 1 -type d |
-            sort -V | tail -n 1)
-
-          for TOOL in aapt2 zipalign apksigner; do
-            if [ ! -x "$BUILD_TOOLS/$TOOL" ]; then
-              echo "::error::找不到工具：$BUILD_TOOLS/$TOOL"
-              exit 1
-            fi
-          done
-
-          echo "directory=$BUILD_TOOLS" >> "$GITHUB_OUTPUT"
-
-      - name: Read actual APK name and version
-        id: apk
+      - name: Align and sign APK
+        id: sign
         env:
-          BUILD_TOOLS: ${{ steps.tools.outputs.directory }}
+          APK_SIGNING_PASSWORD: ${{ secrets.APK_SIGNING_PASSWORD }}
+        shell: bash
         run: |
           set -euo pipefail
 
-          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          unsigned="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          aligned="$RUNNER_TEMP/metacubexd-aligned.apk"
+          signed="$RUNNER_TEMP/metacubexd-arm64-v8a.apk"
+          build_tools="$ANDROID_HOME/build-tools/35.0.0"
 
-          test -f "$UNSIGNED_APK"
+          if [ ! -f "$unsigned" ]; then
+            echo "::error::找不到未签名 APK：$unsigned"
+            find android/app/build/outputs -type f -print
+            exit 1
+          fi
 
-          "$BUILD_TOOLS/aapt2" dump badging \
-            "$UNSIGNED_APK" \
-            > "$RUNNER_TEMP/apk-badging.txt"
+          "$build_tools/zipalign" \
+            -f -v 4 "$unsigned" "$aligned"
 
-          python3 <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          badging = (
-              Path(os.environ["RUNNER_TEMP"])
-              / "apk-badging.txt"
-          ).read_text(encoding="utf-8")
-
-          # 读取 APK 默认应用名称，不硬编码软件名
-          label = re.search(
-              r"^application-label:'(.*)'$",
-              badging,
-              re.MULTILINE,
-          )
-
-          # 默认名称为空时，尝试读取其他语言的名称
-          if label is None or not label.group(1).strip():
-              label = re.search(
-                  r"^application-label-[^:]+:'(.+)'$",
-                  badging,
-                  re.MULTILINE,
-              )
-
-          package = re.search(
-              r"^package:.*$",
-              badging,
-              re.MULTILINE,
-          )
-
-          version = (
-              re.search(r"\bversionName='([^']+)'", package.group(0))
-              if package else None
-          )
-
-          if label is None or not label.group(1).strip():
-              raise SystemExit("无法从 APK 读取应用名称")
-
-          if version is None:
-              raise SystemExit("无法从 APK 读取 versionName")
-
-          app_name = label.group(1).strip()
-          version_name = version.group(1).strip()
-
-          def safe_filename(value):
-              # 保留中文，替换路径分隔符和文件名非法字符
-              value = re.sub(
-                  r'[<>:"/\\|?*\x00-\x1f\x7f]',
-                  "_",
-                  value,
-              ).strip(" .")
-              if not value:
-                  raise SystemExit("清理后的文件名为空")
-              return value
-
-          filename = (
-              f"{safe_filename(app_name)}-"
-              f"{safe_filename(version_name)}-arm64-v8a.apk"
-          )
-
-          with open(
-              os.environ["GITHUB_OUTPUT"],
-              "a",
-              encoding="utf-8",
-          ) as f:
-              f.write(f"app_name={app_name}\n")
-              f.write(f"version={version_name}\n")
-              f.write(f"filename={filename}\n")
-              f.write(f"artifact_name={filename[:-4]}\n")
-              f.write(f"path=release/{filename}\n")
-
-          print(f"应用名称：{app_name}")
-          print(f"应用版本：{version_name}")
-          print(f"APK 文件名：{filename}")
-          PY
-
-      - name: Align, sign and verify APK
-        env:
-          BUILD_TOOLS: ${{ steps.tools.outputs.directory }}
-          APK_PATH: ${{ steps.apk.outputs.path }}
-          RELEASE_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE }}
-          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-        run: |
-          set -euo pipefail
-
-          : "${RELEASE_KEYSTORE:?请配置 RELEASE_KEYSTORE Secret}"
-          : "${RELEASE_KEYSTORE_PASSWORD:?请配置 RELEASE_KEYSTORE_PASSWORD Secret}"
-
-          KEYSTORE="$RUNNER_TEMP/release.jks"
-          trap 'rm -f "$KEYSTORE"' EXIT
-
-          printf '%s\n' "$RELEASE_KEYSTORE" |
-            sed '/^-----/d' |
-            tr -d '\r\n ' |
-            base64 --decode > "$KEYSTORE"
-
-          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          ALIGNED_APK="$RUNNER_TEMP/app-release-aligned.apk"
-
-          mkdir -p release
-
-          "$BUILD_TOOLS/zipalign" \
-            -f -v 4 \
-            "$UNSIGNED_APK" \
-            "$ALIGNED_APK"
-
-          "$BUILD_TOOLS/apksigner" sign \
-            --ks "$KEYSTORE" \
+          "$build_tools/apksigner" sign \
+            --ks "$APK_KEYSTORE_PATH" \
             --ks-key-alias release \
-            --ks-pass env:RELEASE_KEYSTORE_PASSWORD \
-            --key-pass env:RELEASE_KEYSTORE_PASSWORD \
-            --out "$APK_PATH" \
-            "$ALIGNED_APK"
+            --ks-pass env:APK_SIGNING_PASSWORD \
+            --key-pass env:APK_SIGNING_PASSWORD \
+            --out "$signed" \
+            "$aligned"
 
-          "$BUILD_TOOLS/apksigner" verify \
-            --verbose \
-            "$APK_PATH"
+          "$build_tools/apksigner" verify --verbose "$signed"
 
-          python3 <<'PY'
-          import os
-          import zipfile
-
-          apk_path = os.environ["APK_PATH"]
-
-          with zipfile.ZipFile(apk_path) as apk:
-              abis = {
-                  name.split("/")[1]
-                  for name in apk.namelist()
-                  if name.startswith("lib/")
-                  and name.endswith(".so")
-                  and len(name.split("/")) >= 3
-              }
-
-          unexpected = abis - {"arm64-v8a"}
-          if unexpected:
-              raise SystemExit(
-                  f"发现非目标架构原生库：{sorted(unexpected)}"
-              )
-
-          print("原生库架构：", sorted(abis) or "无原生库")
-          print("最终 APK：", apk_path)
-          PY
-
-          ls -lh "$APK_PATH"
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.apk.outputs.artifact_name }}
-          path: ${{ steps.apk.outputs.path }}
-          if-no-files-found: error
-          retention-days: 5
+          echo "apk_path=$signed" >> "$GITHUB_OUTPUT"
 
       - name: Publish APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          target_commitish: meta
-          name: ${{ steps.apk.outputs.app_name }} ${{ steps.apk.outputs.version }} (arm64-v8a)
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: latest-metaboard
+          name: Metacubexd ${{ needs.check-upstream.outputs.upstream_tag }} Android
           body: |
-            应用名称：${{ steps.apk.outputs.app_name }}
-            应用版本：${{ steps.apk.outputs.version }}
-            网页来源：${{ env.UPSTREAM_REPO }}
-            上游版本：${{ steps.upstream.outputs.tag }}
-            目标架构：arm64-v8a
-            APK 文件：${{ steps.apk.outputs.filename }}
-            构建时间：${{ steps.upstream.outputs.timestamp }}
+            Metacubexd Android APK
 
-            构建记录：
-            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          files: ${{ steps.apk.outputs.path }}
+            UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
+
+            上游 Release：
+            https://github.com/MetaCubeX/metacubexd/releases/tag/${{ needs.check-upstream.outputs.upstream_tag }}
+
+            网页资源提交：
+            https://github.com/MetaCubeX/metacubexd/commit/${{ env.PAGES_SHA }}
+
+            Android versionName：${{ needs.check-upstream.outputs.upstream_tag }}
+            原生库 ABI：arm64-v8a
+            图标来源：meta 分支 resources/icon.png
+
+            下载下方 APK 后直接安装，无需解压。
+          files: ${{ steps.sign.outputs.apk_path }}
           fail_on_unmatched_files: true
           overwrite_files: true
           prerelease: false
           draft: false
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+          make_latest: true
